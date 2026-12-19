@@ -8,10 +8,16 @@ Key guarantees:
 - Dual-stores Mock Tests (mock_tests + questions in exact skill/section) with strict SHA-256 deduplication
 """
 
+import asyncio
 import json
+import logging
 import re
-from typing import Any, Dict, List, Optional, Tuple
-from urllib.parse import urljoin, urlparse
+from collections import Counter, deque
+from typing import Any, Dict, List, Optional, Set, Tuple
+from urllib.parse import parse_qsl, urlencode, urljoin, urlparse, urlunparse
+from urllib.robotparser import RobotFileParser
+
+logger = logging.getLogger(__name__)
 
 import httpx
 from bs4 import BeautifulSoup
@@ -35,6 +41,143 @@ from app.crawler.sources import DEFAULT_SOURCES
 from app.database import get_conn, upsert_mock_test, upsert_question, utc_now
 from app.pte_taxonomy import SECTIONS
 from app.validator import DESCRIBE_IMAGE_VALID_KEYWORDS, validate_pte_core_question, validate_question
+
+# Non-content URL path segments skipped early during same-domain BFS
+NON_CONTENT_PATH_PARTS = (
+    "/login", "/signin", "/sign-in", "/logout", "/signup", "/sign-up", "/register",
+    "/cart", "/checkout", "/account", "/profile", "/dashboard", "/admin",
+    "/privacy", "/terms", "/cookie", "/gdpr", "/legal",
+    "/about", "/contact", "/pricing", "/plans", "/faq",
+    "/blog", "/news", "/careers", "/jobs", "/press", "/wp-admin", "/wp-json",
+)
+
+STATIC_ASSET_EXTS = (
+    ".jpg", ".jpeg", ".png", ".gif", ".webp", ".svg", ".ico", ".bmp",
+    ".css", ".js", ".mjs", ".map", ".json", ".xml", ".txt",
+    ".pdf", ".zip", ".rar", ".7z", ".tar", ".gz",
+    ".mp3", ".mp4", ".mpeg", ".wav", ".ogg", ".m4a", ".webm", ".mov",
+    ".woff", ".woff2", ".ttf", ".eot", ".otf",
+)
+
+TRACKING_QUERY_PARAMS = {
+    "fbclid", "gclid", "mc_cid", "mc_eid", "ref", "source", "igshid",
+}
+
+
+def normalize_url(url: str) -> str:
+    """Normalize URL by stripping fragments, tracking/UTM params, and trailing slash noise."""
+    parsed = urlparse((url or "").strip())
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        return ""
+    scheme = parsed.scheme.lower()
+    netloc = parsed.netloc.lower()
+    path = re.sub(r"/{2,}", "/", parsed.path or "/")
+    if len(path) > 1 and path.endswith("/"):
+        path = path.rstrip("/")
+    query_pairs = [
+        (k, v)
+        for k, v in parse_qsl(parsed.query, keep_blank_values=False)
+        if not k.lower().startswith("utm_") and k.lower() not in TRACKING_QUERY_PARAMS
+    ]
+    query_pairs.sort()
+    query = urlencode(query_pairs)
+    return urlunparse((scheme, netloc, path, "", query, ""))
+
+
+def should_skip_url(url: str, base_netloc: str) -> bool:
+    """Return True if URL is off-domain, static asset, or non-content utility page."""
+    parsed = urlparse(url)
+    if parsed.scheme not in ("http", "https"):
+        return True
+    if parsed.netloc.lower() != base_netloc.lower():
+        return True
+    low_path = (parsed.path or "").lower()
+    if any(low_path.endswith(ext) for ext in STATIC_ASSET_EXTS):
+        return True
+    if any(part in low_path for part in NON_CONTENT_PATH_PARTS):
+        return True
+    return False
+
+
+async def _fetch_robots_parser(client: httpx.AsyncClient, origin: str) -> RobotFileParser:
+    """Fetch and parse <origin>/robots.txt politely (fail-open only when 404/absent)."""
+    rp = RobotFileParser()
+    robots_url = f"{origin.rstrip('/')}/robots.txt"
+    rp.set_url(robots_url)
+    try:
+        resp = await client.get(robots_url, timeout=10.0)
+        if resp.status_code == 200 and "text/plain" in resp.headers.get("content-type", "").lower():
+            rp.parse(resp.text.splitlines())
+        else:
+            rp.parse([])
+    except Exception as exc:
+        logger.warning("Failed to fetch robots.txt at %s: %s", robots_url, exc)
+        rp.parse([])
+    return rp
+
+
+async def _discover_sitemap_urls(
+    client: httpx.AsyncClient,
+    origin: str,
+    base_netloc: str,
+    limit: int = 50,
+) -> List[str]:
+    """Fetch <origin>/sitemap.xml and return normalized same-domain candidate URLs."""
+    sitemap_url = f"{origin.rstrip('/')}/sitemap.xml"
+    discovered: List[str] = []
+    try:
+        resp = await client.get(sitemap_url, timeout=12.0)
+        if resp.status_code != 200:
+            return []
+        raw_locs = re.findall(r"<loc>\s*(https?://[^<\s]+)\s*</loc>", resp.text, flags=re.I)
+        for loc in raw_locs:
+            norm = normalize_url(loc)
+            if not norm or should_skip_url(norm, base_netloc):
+                continue
+            if norm not in discovered:
+                discovered.append(norm)
+            if len(discovered) >= limit:
+                break
+    except Exception as exc:
+        logger.debug("Sitemap discovery skipped for %s: %s", sitemap_url, exc)
+    return discovered
+
+
+async def _fetch_with_retry(
+    client: httpx.AsyncClient,
+    url: str,
+    max_retries: int = 2,
+    base_delay: float = 0.8,
+) -> Tuple[Optional[httpx.Response], Optional[str]]:
+    """Fetch URL with exponential backoff on transient 5xx / 429 / network errors (respects Retry-After)."""
+    last_err: Optional[str] = None
+    for attempt in range(max_retries + 1):
+        try:
+            resp = await client.get(url)
+            if resp.status_code == 429 or 500 <= resp.status_code < 600:
+                last_err = f"http_{resp.status_code}"
+                if attempt < max_retries:
+                    retry_after = resp.headers.get("Retry-After")
+                    try:
+                        wait_s = min(10.0, float(retry_after)) if retry_after else base_delay * (2 ** attempt)
+                    except ValueError:
+                        wait_s = base_delay * (2 ** attempt)
+                    await asyncio.sleep(wait_s)
+                    continue
+                return resp, last_err
+            return resp, None
+        except (httpx.TimeoutException, httpx.NetworkError) as exc:
+            last_err = type(exc).__name__
+            logger.warning("Transient fetch error (%s) for %s [attempt %d/%d]", last_err, url, attempt + 1, max_retries + 1)
+            if attempt < max_retries:
+                await asyncio.sleep(base_delay * (2 ** attempt))
+                continue
+            return None, last_err
+        except Exception as exc:
+            logger.warning("Unexpected fetch error for %s: %s", url, exc)
+            return None, type(exc).__name__
+    return None, last_err
+
 
 # Multilingual cues indicating an actual PTE Core prompt/sample follows
 MULTILINGUAL_PROMPT_CUES = (
@@ -186,24 +329,23 @@ def _extract_questions_from_html(
     discovered_links: List[str] = []
 
     base_domain = urlparse(page_url).netloc.lower()
+    norm_page_url = normalize_url(page_url)
+    seen_links: Set[str] = {norm_page_url} if norm_page_url else set()
     for a in soup.find_all("a", href=True):
-        href = urljoin(page_url, a["href"])
-        parsed = urlparse(href)
-        if parsed.netloc.lower() == base_domain and any(
-            kw in href.lower()
-            for kw in (
-                "pte-core", "respond-to-a-situation", "write-email",
-                "read-aloud", "describe-image", "write-from-dictation",
-                "summarize-written-text", "summarize-spoken-text",
-            )
-        ):
-            clean_href = href.split("#")[0]
-            if clean_href not in discovered_links and clean_href != page_url and "ielts" not in clean_href.lower():
-                discovered_links.append(clean_href)
+        raw_href = urljoin(page_url, a["href"])
+        norm_href = normalize_url(raw_href)
+        if not norm_href or norm_href in seen_links:
+            continue
+        if should_skip_url(norm_href, base_domain):
+            continue
+        if "ielts" in norm_href.lower() or "toefl" in norm_href.lower():
+            continue
+        seen_links.add(norm_href)
+        discovered_links.append(norm_href)
 
     main_container = soup.find("main") or soup.find("article") or soup.body
     if not main_container:
-        return [], discovered_links[:8]
+        return [], discovered_links[:60]
 
     # 1. Explicit audio files (<audio> / .mp3)
     for idx, audio in enumerate(main_container.find_all("audio"), start=1):
@@ -340,7 +482,7 @@ def _extract_questions_from_html(
             }
         )
 
-    return extracted, discovered_links[:8]
+    return extracted, discovered_links[:60]
 
 
 def purge_non_standard_questions(exam_type: Optional[str] = None) -> Dict[str, int]:
@@ -369,8 +511,11 @@ async def run_crawl_job(
     source_ids: Optional[List[str]] = None,
     custom_urls: Optional[List[str]] = None,
     download_media_files: bool = True,
-    max_pages_per_source: int = 2,
+    max_pages_per_source: int = 25,
     per_section_limit: int = 100,
+    max_depth: int = 3,
+    rate_limit_delay: float = 0.5,
+    max_retries: int = 2,
 ) -> Dict[str, Any]:
     """Execute strict async crawl across multilingual PTE Core websites & Telegram channels."""
     seed_default_sources()
@@ -415,6 +560,7 @@ async def run_crawl_job(
             )
 
     logs: List[Dict[str, Any]] = []
+    rejected_reasons: Counter = Counter()
     pages_fetched = 0
     questions_added = 0
     duplicates_skipped = 0
@@ -422,6 +568,7 @@ async def run_crawl_job(
     mock_tests_added = 0
     media_downloaded = 0
     sources_processed = 0
+    sources_failed = 0
 
     async with httpx.AsyncClient(
         headers={"User-Agent": USER_AGENT, "Accept-Language": "en-US,en;q=0.9,fa;q=0.7,zh-CN;q=0.7,hi;q=0.7"},
@@ -434,13 +581,6 @@ async def run_crawl_job(
             src_name = src["name"]
             is_official = bool(src.get("is_official"))
             default_section = src.get("default_section")
-
-            to_visit = [src_url]
-            visited = set()
-            src_question_ids: List[int] = []
-            src_added = 0
-            src_rejected = 0
-            src_status = "ok"
 
             # Dedicated high-precision sitemap crawler for PTEKing.com
             if "pteking.com/sitemap.xml" in src_url.lower():
@@ -455,36 +595,90 @@ async def run_crawl_job(
                 rejected_non_standard += pk_res["rejected_non_standard"]
                 media_downloaded += pk_res["media_downloaded"]
                 src_added = pk_res["questions_added"]
+                pk_status = "ok" if src_added > 0 else ("empty" if pk_res["pages_fetched"] > 1 else "failed")
+                if pk_status == "failed":
+                    sources_failed += 1
                 logs.extend(pk_res["logs"])
                 with get_conn() as conn:
                     conn.execute(
                         """
                         UPDATE crawl_sources
-                        SET last_crawled_at = ?, last_status = 'ok', questions_found = questions_found + ?
+                        SET last_crawled_at = ?, last_status = ?, questions_found = questions_found + ?
                         WHERE id = ?
                         """,
-                        (utc_now(), src_added, src["id"]),
+                        (utc_now(), pk_status, src_added, src["id"]),
                     )
                 continue
 
-            while to_visit and len(visited) < max(1, max_pages_per_source):
-                url = to_visit.pop(0)
+            parsed_src = urlparse(src_url)
+            origin = f"{parsed_src.scheme}://{parsed_src.netloc}"
+            base_netloc = parsed_src.netloc.lower()
+            robots = await _fetch_robots_parser(client, origin)
+
+            queue: deque = deque()
+            queued: Set[str] = set()
+            visited: Set[str] = set()
+
+            start_norm = normalize_url(src_url)
+            if start_norm:
+                queue.append((start_norm, 0))
+                queued.add(start_norm)
+
+            # Dynamically seed same-domain BFS from the site's own sitemap.xml (non-Telegram)
+            if "t.me/" not in base_netloc:
+                sitemap_urls = await _discover_sitemap_urls(
+                    client, origin, base_netloc, limit=max(10, max_pages_per_source * 2)
+                )
+                for sm_url in sitemap_urls:
+                    if sm_url not in queued:
+                        queue.append((sm_url, 1))
+                        queued.add(sm_url)
+
+            src_question_ids: List[int] = []
+            src_added = 0
+            src_rejected = 0
+            src_errors = 0
+            src_pages = 0
+
+            while queue and src_pages < max(1, max_pages_per_source):
+                url, depth = queue.popleft()
                 if url in visited:
                     continue
+                if depth > max(0, max_depth):
+                    continue
+                if should_skip_url(url, base_netloc):
+                    continue
+                if "t.me/" not in base_netloc and not robots.can_fetch(USER_AGENT, url):
+                    logs.append({"source": src_name, "url": url, "status": "skipped_by_robots_txt"})
+                    continue
+
                 visited.add(url)
+                if src_pages > 0 and rate_limit_delay > 0:
+                    await asyncio.sleep(rate_limit_delay)
+
+                resp, fetch_err = await _fetch_with_retry(client, url, max_retries=max_retries)
+                pages_fetched += 1
+                src_pages += 1
+
+                if resp is None:
+                    src_errors += 1
+                    rejected_reasons[f"fetch_{fetch_err or 'error'}"] += 1
+                    logs.append({"source": src_name, "url": url, "status": f"Error: {fetch_err}"})
+                    continue
+
+                if resp.status_code in (401, 403, 429):
+                    src_errors += 1
+                    rejected_reasons[f"http_{resp.status_code}"] += 1
+                    logs.append({"source": src_name, "url": url, "status": f"HTTP {resp.status_code} (skipped)"})
+                    continue
+
+                if resp.status_code != 200 or "text/html" not in resp.headers.get("content-type", "").lower():
+                    src_errors += 1
+                    rejected_reasons[f"http_{resp.status_code}"] += 1
+                    logs.append({"source": src_name, "url": url, "status": f"HTTP {resp.status_code} / non-HTML"})
+                    continue
 
                 try:
-                    resp = await client.get(url)
-                    pages_fetched += 1
-                    if resp.status_code in (401, 403, 429):
-                        src_status = f"blocked_{resp.status_code}"
-                        logs.append({"source": src_name, "url": url, "status": f"HTTP {resp.status_code} (skipped)"})
-                        continue
-                    if resp.status_code != 200 or "text/html" not in resp.headers.get("content-type", "").lower():
-                        src_status = f"http_{resp.status_code}"
-                        logs.append({"source": src_name, "url": url, "status": f"HTTP {resp.status_code}"})
-                        continue
-
                     raw_questions, next_links = _extract_questions_from_html(
                         html=resp.text,
                         page_url=str(resp.url),
@@ -493,21 +687,24 @@ async def run_crawl_job(
                         default_section=default_section,
                     )
 
-                    for lnk in next_links:
-                        if lnk not in visited and lnk not in to_visit:
-                            to_visit.append(lnk)
+                    if depth < max(0, max_depth):
+                        for lnk in next_links:
+                            if lnk not in visited and lnk not in queued and not should_skip_url(lnk, base_netloc):
+                                queue.append((lnk, depth + 1))
+                                queued.add(lnk)
 
                     page_valid = 0
                     page_rejected = 0
                     for raw_q in raw_questions:
                         enriched = classify_question(raw_q)
 
-                        # STRICT PRE-INSERTION PEARSON PTE CORE GATE
-                        is_valid, reason = validate_pte_core_question(enriched)
+                        # STRICT PRE-INSERTION VALIDATION GATE (exam-aware)
+                        is_valid, reason = validate_question(enriched)
                         if not is_valid:
                             rejected_non_standard += 1
                             src_rejected += 1
                             page_rejected += 1
+                            rejected_reasons[reason] += 1
                             continue
 
                         # Only download media for questions that PASSED validation!
@@ -518,16 +715,23 @@ async def run_crawl_job(
                                     enriched["image_path"] = saved_img
                                     media_downloaded += 1
                                 elif enriched["section"] == "describe_image":
-                                    # Reject Describe Image if image failed strict exam-image check!
                                     rejected_non_standard += 1
                                     src_rejected += 1
                                     page_rejected += 1
+                                    rejected_reasons["image_download_failed"] += 1
                                     continue
                             if enriched.get("audio_source_url"):
                                 saved_aud = await download_media(client, enriched["audio_source_url"], "audio")
                                 if saved_aud:
                                     enriched["audio_path"] = saved_aud
                                     media_downloaded += 1
+                                else:
+                                    # Reject audio tasks when audio download fails
+                                    rejected_non_standard += 1
+                                    src_rejected += 1
+                                    page_rejected += 1
+                                    rejected_reasons["audio_download_failed"] += 1
+                                    continue
 
                         qid, is_new = upsert_question(enriched)
                         src_question_ids.append(qid)
@@ -537,23 +741,34 @@ async def run_crawl_job(
                             src_added += 1
                         else:
                             duplicates_skipped += 1
+                            rejected_reasons["duplicate"] += 1
 
                     logs.append(
                         {
                             "source": src_name,
                             "url": url,
+                            "depth": depth,
                             "status": f"OK — accepted {page_valid}, rejected {page_rejected} non-standard",
                         }
                     )
                 except Exception as exc:
-                    src_status = f"error: {type(exc).__name__}"
-                    logs.append({"source": src_name, "url": url, "status": f"Error: {exc}"})
+                    src_errors += 1
+                    logger.exception("Error processing %s from %s", url, src_name)
+                    logs.append({"source": src_name, "url": url, "status": f"Error: {type(exc).__name__}: {exc}"})
+
+            if src_added > 0:
+                src_status = "ok" if src_errors == 0 else "partial"
+            elif src_errors > 0 and src_errors >= max(1, src_pages):
+                src_status = "failed"
+                sources_failed += 1
+            else:
+                src_status = "empty"
 
             unique_qids = list(dict.fromkeys(src_question_ids))
             if len(unique_qids) >= 4 and (src.get("source_type") == "mock" or "mock" in src_url.lower()):
                 _, mt_new = upsert_mock_test(
                     title=f"{src_name} — Crawled Mock Test",
-                    description=f"Verified PTE Core Mock Test crawled from {src_url}. All questions are also stored in their respective PTE Core skill/section banks.",
+                    description=f"Crawled Mock Test from {src_url}. All questions are also stored in their respective skill/section banks.",
                     source_name=src_name,
                     source_url=src_url,
                     is_official=is_official,
@@ -573,17 +788,25 @@ async def run_crawl_job(
                         (utc_now(), src_status, src_added, src["id"]),
                     )
 
+    if questions_added > 0:
+        job_status = "completed" if sources_failed == 0 else "partial"
+    elif sources_processed > 0 and sources_failed == sources_processed:
+        job_status = "failed"
+    else:
+        job_status = "empty"
+
     finished = utc_now()
     with get_conn() as conn:
         conn.execute(
             """
             UPDATE crawl_jobs
-            SET status = 'completed', finished_at = ?, sources_processed = ?,
+            SET status = ?, finished_at = ?, sources_processed = ?,
                 pages_fetched = ?, questions_added = ?, duplicates_skipped = ?,
                 mock_tests_added = ?, media_downloaded = ?, log_json = ?
             WHERE id = ?
             """,
             (
+                job_status,
                 finished,
                 sources_processed,
                 pages_fetched,
@@ -598,12 +821,13 @@ async def run_crawl_job(
 
     return {
         "job_id": job_id,
-        "status": "completed",
+        "status": job_status,
         "sources_processed": sources_processed,
         "pages_fetched": pages_fetched,
         "questions_added": questions_added,
         "duplicates_skipped": duplicates_skipped,
         "rejected_non_standard": rejected_non_standard,
+        "rejected_reasons": dict(rejected_reasons),
         "mock_tests_added": mock_tests_added,
         "media_downloaded": media_downloaded,
         "logs": logs,

@@ -23,7 +23,7 @@ DEFAULT_SOURCES: List[Dict[str, Any]] = [
         "name": "PTEKing — Real Exam Bank (14 PTE Core Sections + Charts)",
         "url": "https://pteking.com/sitemap.xml",
         "source_type": "practice",
-        "is_official": True,
+        "is_official": False,
         "default_skill": None,
         "default_section": None,
     },

@@ -36,14 +36,19 @@ def compute_content_hash(
     title: str = "",
     exam_type: str = "pte_core",
     question_transcript: Optional[str] = None,
+    options: Optional[Any] = None,
 ) -> str:
-    """Generate a deterministic SHA-256 hash so identical questions are stored only once."""
+    """Generate a deterministic SHA-256 hash for strict normalized deduplication.
+
+    Fingerprints exam_type + section + lowercased/punctuation-stripped/whitespace-collapsed
+    prompt (and transcript/options when needed) so identical or near-identical duplicates
+    collapse to the same row.
+    """
     effective_prompt = prompt_text or question_transcript or ""
     norm_prompt = normalize_for_hash(effective_prompt)
     norm_transcript = normalize_for_hash(transcript or "")
     norm_title = normalize_for_hash(title)
 
-    # Prefer actual question content; include transcript so audio tasks with identical instructions remain distinct
     if norm_transcript and norm_prompt and norm_transcript != norm_prompt:
         primary = f"{norm_prompt}|{norm_transcript}"
     else:
@@ -51,7 +56,20 @@ def compute_content_hash(
     if not primary:
         primary = (image_source_url or audio_source_url or norm_title).strip().lower()
 
-    prefix = "" if exam_type == "pte_core" else f"{exam_type.strip().lower()}::"
+    # Preserve distinctness for image-based tasks whose prompt text is generic instructions
+    if image_source_url and (not primary or "look at the image" in primary or "describe in detail" in primary):
+        primary = f"{primary}|img:{image_source_url.strip().lower().split('?')[0]}"
+
+    # Include normalized options when present so distinct MCQs sharing boilerplate stems don't collide
+    if options and isinstance(options, list):
+        norm_opts = "|".join(
+            normalize_for_hash(json.dumps(o, ensure_ascii=False, sort_keys=True) if isinstance(o, dict) else str(o))
+            for o in options
+        )
+        if norm_opts:
+            primary = f"{primary}|opts:{norm_opts}"
+
+    prefix = f"{(exam_type or 'pte_core').strip().lower()}::"
     fingerprint = f"{prefix}{section.strip().lower()}::{primary}"
     return hashlib.sha256(fingerprint.encode("utf-8")).hexdigest()
 
@@ -223,6 +241,7 @@ def upsert_question(data: Dict[str, Any]) -> Tuple[int, bool]:
         title=data.get("title", ""),
         exam_type=exam_type,
         question_transcript=data.get("question_transcript"),
+        options=data.get("options"),
     )
 
     now = utc_now()
@@ -274,8 +293,10 @@ def upsert_question(data: Dict[str, Any]) -> Tuple[int, bool]:
                 updates["prompt_text"] = data["prompt_text"]
             if not existing["appeared_in_official_exam"] and data.get("appeared_in_official_exam"):
                 updates["appeared_in_official_exam"] = 1
-                updates["validity"] = "official_verified"
-                updates["validity_score"] = 100
+                # Only upgrade to official_verified/100 when explicitly verified by classifier
+                if data.get("validity") == "official_verified":
+                    updates["validity"] = "official_verified"
+                    updates["validity_score"] = int(data.get("validity_score") or 100)
             if (data.get("historical_count") or 0) > (existing["historical_count"] or 0):
                 updates["historical_count"] = data["historical_count"]
                 updates["frequency_tier"] = data.get("frequency_tier", existing["frequency_tier"])
@@ -600,9 +621,14 @@ def update_question(question_id: int, updates: Dict[str, Any]) -> Optional[Dict[
                 db_updates["tags_json"] = json.dumps(v, ensure_ascii=False)
             elif k == "appeared_in_official_exam":
                 db_updates[k] = 1 if v else 0
-                if v:
+                # Do NOT blindly stamp official_verified / 100 on manual flag toggle;
+                # preserve current validity/score or default to needs_review when unverified.
+                if v and updates.get("validity") == "official_verified":
                     db_updates["validity"] = "official_verified"
-                    db_updates["validity_score"] = 100
+                    db_updates["validity_score"] = int(updates.get("validity_score") or 100)
+                elif not v and existing["validity"] == "official_verified":
+                    db_updates["validity"] = "needs_review"
+                    db_updates["validity_score"] = min(int(existing["validity_score"] or 50), 50)
             elif k in allowed:
                 db_updates[k] = v
 
