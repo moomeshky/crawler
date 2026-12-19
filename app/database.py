@@ -714,6 +714,8 @@ def list_mock_tests(exam_type: Optional[str] = "pte_core") -> List[Dict[str, Any
                 (r["id"],),
             ).fetchall()
             d["skill_breakdown"] = {sr["skill"]: sr["cnt"] for sr in skill_rows}
+            d["skill_count"] = len(d["skill_breakdown"])
+            d["is_full_mock"] = d["skill_count"] >= 4
             result.append(d)
         return result
 
@@ -752,7 +754,20 @@ def get_stats(exam_type: Optional[str] = "pte_core") -> Dict[str, Any]:
     p = [exam_type] if exam_type else []
     with get_conn() as conn:
         total_questions = conn.execute(f"SELECT COUNT(*) AS c FROM questions {w_q}", p).fetchone()["c"]
-        total_mocks = conn.execute(f"SELECT COUNT(*) AS c FROM mock_tests {w_q}", p).fetchone()["c"]
+        m_where = "WHERE m.exam_type = ?" if exam_type else ""
+        mock_skill_rows = conn.execute(
+            f"""
+            SELECT m.id, COUNT(DISTINCT q.skill) AS skill_count
+            FROM mock_tests m
+            LEFT JOIN mock_test_questions mtq ON mtq.mock_test_id = m.id
+            LEFT JOIN questions q ON q.id = mtq.question_id
+            {m_where}
+            GROUP BY m.id
+            """,
+            p,
+        ).fetchall()
+        total_mocks = sum(1 for r in mock_skill_rows if r["skill_count"] >= 4)
+        total_practice_sets = sum(1 for r in mock_skill_rows if r["skill_count"] < 4)
         official_count = conn.execute(
             f"SELECT COUNT(*) AS c FROM questions WHERE appeared_in_official_exam = 1 {a_q}", p
         ).fetchone()["c"]
@@ -774,6 +789,7 @@ def get_stats(exam_type: Optional[str] = "pte_core") -> Dict[str, Any]:
             "exam_type": exam_type or "all",
             "total_questions": total_questions,
             "total_mock_tests": total_mocks,
+            "total_practice_sets": total_practice_sets,
             "official_verified_count": official_count,
             "images_stored": with_images,
             "audio_stored": with_audio,

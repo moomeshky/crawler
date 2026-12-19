@@ -428,6 +428,38 @@ def _extract_celpiphub_items(
     return items
 
 
+
+
+def _normalize_celpip_mock_label(raw_label: str) -> str:
+    """Normalize a CELPIP test label into a canonical mock-set title.
+
+    Strips per-skill/per-task/per-part suffixes so Listening, Reading, Writing,
+    and Speaking pages for the same Set/Test merge into a single mock_tests row.
+    """
+    label = re.sub(r"\s+", " ", (raw_label or "")).strip()
+    if not label:
+        return ""
+
+    # Canonical form for "CELPIP Golden — Set X Test Y ..."
+    m_set = re.search(r"\bset\s*(\d+)\s*(?:[-–—:,]?\s*test\s*([a-z0-9]+))?", label, flags=re.I)
+    if m_set:
+        set_num = m_set.group(1)
+        test_var = m_set.group(2).upper() if m_set.group(2) else ""
+        if "celpip golden" in label.lower():
+            return f"CELPIP Golden — Set {set_num} Test {test_var}".strip() if test_var else f"CELPIP Golden — Set {set_num}"
+        if "celpip" in label.lower():
+            return f"CELPIP — Set {set_num} Test {test_var}".strip() if test_var else f"CELPIP — Set {set_num}"
+
+    # Strip trailing skill / task / part / practice suffixes
+    cleaned = re.sub(
+        r"\s*(?:[-–—:|/\(]+\s*)?(?:listening|reading|writing|speaking|task\s*\d+|part\s*\d+|practice(?:\s*test)?|mock\s*test|full\s*test|sample)\b.*$",
+        "",
+        label,
+        flags=re.I,
+    ).strip(" -–—:|/")
+    return cleaned or label
+
+
 async def ingest_celpiphub_page(
     html: str,
     page_url: str,
@@ -522,11 +554,13 @@ async def ingest_celpiphub_page(
             else:
                 duplicates += 1
 
-    # Dual-store into a Mock Test grouped by test_label (e.g. "CELPIP Golden — Set 1 Test A")
-    if qids and test_label:
-        is_golden = "celpip golden" in test_label.lower()
+    # Dual-store into a single canonical Mock Test grouped by normalized set label
+    # (prevents splitting Listening/Reading/Writing/Speaking pages into separate mock_tests rows)
+    canonical_label = _normalize_celpip_mock_label(test_label)
+    if qids and canonical_label:
+        is_golden = "celpip golden" in canonical_label.lower()
         upsert_mock_test(
-            title=test_label,
+            title=canonical_label,
             description=f"CELPIP Practice Test crawled from CELPIPHub ({page_url})",
             source_name="CELPIPHub Golden (Official Past Exam)" if is_golden else "CELPIPHub Mad",
             source_url=page_url,
