@@ -1,0 +1,381 @@
+<!DOCTYPE html>
+<html lang="fa" dir="rtl">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>پنل مدیریت و کراولر هوشمند آزمون PTE Core</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Sidebar -->
+    <aside class="sidebar">
+      <div class="brand">
+        <h1>Multi-Exam Bank</h1>
+        <p>سامانه جمع‌آوری، OCR و پالایش سوالات آزمون‌های بین‌المللی</p>
+        <div style="margin-top:10px;">
+          <label style="font-size:0.75rem;color:var(--muted);display:block;margin-bottom:4px;">آزمون فعال:</label>
+          <select id="exam-switcher" onchange="switchExam(this.value)" style="width:100%;padding:7px 10px;font-weight:600;border-radius:8px;">
+            <option value="pte_core">PTE Core (English)</option>
+            <option value="celpip">CELPIP General (English)</option>
+            <option value="tcf">TCF (Français)</option>
+            <option value="tef">TEF (Français)</option>
+          </select>
+        </div>
+      </div>
+
+      <button class="nav-btn active" data-view="overview">
+        <span>📊 داشبورد و آمار کلی</span>
+      </button>
+      <button class="nav-btn" data-view="questions">
+        <span>📚 بانک سوالات (۱۹ بخش)</span>
+        <span class="badge badge-high" id="nav-q-count">0</span>
+      </button>
+      <button class="nav-btn" data-view="mocks">
+        <span>📝 آزمون‌های ماک (Mock Tests)</span>
+        <span class="badge badge-official" id="nav-m-count">0</span>
+      </button>
+      <button class="nav-btn" data-view="crawler">
+        <span>🕷️ کراولر وب و منابع</span>
+      </button>
+
+      <div class="skill-nav-group">
+        <div class="skill-nav-title">دسترسی سریع به ۴ مهارت رسمی</div>
+        <button class="nav-btn" onclick="jumpToSkill('speaking')"><span>🎙️ اسپیکینگ (Speaking)</span><span id="nav-speaking">0</span></button>
+        <button class="nav-btn" onclick="jumpToSkill('writing')"><span>✍️ رایتینگ (Writing)</span><span id="nav-writing">0</span></button>
+        <button class="nav-btn" onclick="jumpToSkill('reading')"><span>📖 ریدینگ (Reading)</span><span id="nav-reading">0</span></button>
+        <button class="nav-btn" onclick="jumpToSkill('listening')"><span>🎧 لیسنینگ (Listening)</span><span id="nav-listening">0</span></button>
+      </div>
+    </aside>
+
+    <!-- Main Content -->
+    <main class="main">
+      <!-- OVERVIEW VIEW -->
+      <section id="view-overview">
+        <div class="topbar">
+          <div>
+            <h2 id="overview-title">داشبورد تخصصی آزمون PTE Core</h2>
+            <div id="overview-subtitle" style="font-size:0.84rem;color:var(--muted);">ساختار رسمی آزمون، ذخیره دوگانه آزمون‌های ماک و حذف هوشمند سوالات تکراری</div>
+          </div>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;">
+            <button class="btn" id="btn-capture-toggle" onclick="toggleCaptureWatcher()">📸 شکارچی اسکرین‌شات: خاموش</button>
+            <button class="btn btn-primary" onclick="openAddQuestionModal()">➕ افزودن سوال جدید</button>
+            <button class="btn btn-success" onclick="switchView('crawler')">🕷️ اجرای کراولر اینترنت</button>
+          </div>
+        </div>
+
+        <div class="stats-grid" id="overview-stats"></div>
+
+        <div class="panel" id="capture-panel" style="margin-bottom:16px;">
+          <div class="panel-title" style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;">
+            <span>📸 شکارچی خودکار اسکرین‌شات و متن کلیپ‌بورد (در هر تب یا برنامه دیگر)</span>
+            <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+              <select id="capture-section-hint" onchange="onCaptureSectionChange()" style="padding:6px 10px;font-size:0.82rem;">
+                <option value="auto">🤖 تشخیص خودکار تسک (پیشنهادی)</option>
+              </select>
+              <button class="btn btn-primary" id="btn-capture-panel-toggle" onclick="toggleCaptureWatcher()">▶️ فعال‌سازی رصد خودکار</button>
+            </div>
+          </div>
+          <div style="font-size:0.82rem;color:var(--muted);margin-bottom:10px;">
+            پس از فعال‌سازی، در هر تب مرورگر یا برنامه دیگری که باشید کافیست <strong>اسکرین‌شات بگیرید (Win+Shift+S / PrintScreen)</strong> یا <strong>متن را کپی کنید (Ctrl+C)</strong>؛ ربات نوع تسک (متنی یا تصویری Describe Image) را تشخیص داده، استانداردهای پیرسون و تکراری نبودن را چک می‌کند و مستقیماً در دیتابیس ذخیره می‌نماید.
+          </div>
+          <div id="capture-live-status" style="font-size:0.82rem;color:var(--muted);">وضعیت: غیرفعال</div>
+          <div id="capture-events" style="margin-top:8px;display:flex;flex-direction:column;gap:6px;"></div>
+        </div>
+
+        <div class="panel">
+          <div class="panel-title">
+            <span>ساختار رسمی آزمون PTE Core (برای مشاهده سوالات هر بخش کلیک کنید)</span>
+          </div>
+          <div class="skills-grid" id="taxonomy-grid"></div>
+        </div>
+      </section>
+
+      <!-- QUESTIONS VIEW -->
+      <section id="view-questions" class="hidden">
+        <div class="topbar">
+          <h2>بانک سوالات و دسته‌بندی هوشمند</h2>
+          <div style="display:flex;gap:8px;">
+            <button class="btn btn-primary" onclick="openAddQuestionModal()">➕ افزودن سوال دستی</button>
+            <button class="btn" onclick="resetFilters()">🔄 پاک کردن فیلترها</button>
+          </div>
+        </div>
+
+        <div class="panel">
+          <div class="filter-bar">
+            <input type="text" id="f-search" placeholder="🔍 جستجو در متن، عنوان، منبع..." oninput="debouncedLoadQuestions()" />
+            <select id="f-skill" onchange="onSkillFilterChange()">
+              <option value="">همه مهارت‌ها (۴ مهارت)</option>
+            </select>
+            <select id="f-section" onchange="loadQuestions(1)">
+              <option value="">همه بخش‌های PTE Core</option>
+            </select>
+            <select id="f-difficulty" onchange="loadQuestions(1)">
+              <option value="">سطح سختی (همه)</option>
+              <option value="easy">آسان (Easy)</option>
+              <option value="medium">متوسط (Medium)</option>
+              <option value="hard">سخت (Hard)</option>
+            </select>
+            <select id="f-probability" onchange="loadQuestions(1)">
+              <option value="">احتمال وقوع در آزمون</option>
+              <option value="very_high">بسیار زیاد (پیش‌بینی)</option>
+              <option value="high">زیاد (High)</option>
+              <option value="medium">متوسط (Medium)</option>
+              <option value="low">کم (Low)</option>
+            </select>
+            <select id="f-frequency" onchange="loadQuestions(1)">
+              <option value="">تکرار در آزمون‌های قبلی</option>
+              <option value="very_frequent">بسیار پرتکرار</option>
+              <option value="frequent">پرتکرار</option>
+              <option value="occasional">گاه‌به‌گاه</option>
+              <option value="rare">نادر</option>
+              <option value="unknown">نامشخص</option>
+            </select>
+            <select id="f-validity" onchange="loadQuestions(1)">
+              <option value="">میزان اعتبار (استاندارد پیرسون)</option>
+              <option value="official_verified">کاملاً معتبر (آزمون رسمی)</option>
+              <option value="high_standard">استاندارد بالا (پیرسون)</option>
+              <option value="moderate_standard">استاندارد متوسط</option>
+              <option value="needs_review">نیازمند بررسی</option>
+            </select>
+            <select id="f-media" onchange="loadQuestions(1)">
+              <option value="">نوع محتوا (متن/تصویر/صوت/ویدیو)</option>
+              <option value="text">متنی (Text)</option>
+              <option value="image">تصویری (Image)</option>
+              <option value="audio">صوتی (Audio)</option>
+              <option value="video">ویدیویی (Video)</option>
+            </select>
+          </div>
+
+          <!-- Bulk Categorization Bar -->
+          <div id="bulk-bar" class="bulk-bar hidden">
+            <span><strong id="bulk-count">0</strong> سوال انتخاب شده:</span>
+            <select id="bulk-section">
+              <option value="">تغییر بخش...</option>
+            </select>
+            <select id="bulk-difficulty">
+              <option value="">تغییر سختی...</option>
+              <option value="easy">آسان</option>
+              <option value="medium">متوسط</option>
+              <option value="hard">سخت</option>
+            </select>
+            <select id="bulk-probability">
+              <option value="">تغییر احتمال وقوع...</option>
+              <option value="very_high">بسیار زیاد</option>
+              <option value="high">زیاد</option>
+              <option value="medium">متوسط</option>
+              <option value="low">کم</option>
+            </select>
+            <select id="bulk-validity">
+              <option value="">تغییر اعتبار...</option>
+              <option value="official_verified">کاملاً معتبر (رسمی)</option>
+              <option value="high_standard">استاندارد بالا</option>
+              <option value="moderate_standard">استاندارد متوسط</option>
+              <option value="needs_review">نیازمند بررسی</option>
+            </select>
+            <button class="btn btn-primary btn-sm" onclick="applyBulkCategorize()">اعمال دسته‌بندی گروهی</button>
+            <button class="btn btn-sm" onclick="clearSelection()">لغو انتخاب</button>
+          </div>
+
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;font-size:0.83rem;color:var(--muted);">
+            <span id="q-result-summary">در حال بارگذاری...</span>
+            <div id="q-pagination" style="display:flex;gap:6px;"></div>
+          </div>
+
+          <div id="question-list" class="question-list"></div>
+        </div>
+      </section>
+
+      <!-- MOCK TESTS VIEW -->
+      <section id="view-mocks" class="hidden">
+        <div class="topbar">
+          <div>
+            <h2>آزمون‌های ماک (Mock Tests)</h2>
+            <div style="font-size:0.83rem;color:var(--muted);">هر آزمون ماک به صورت کامل در این بخش ذخیره شده و همزمان تمام سوالات آن در بخش مهارت مربوطه نیز ثبت شده‌اند.</div>
+          </div>
+        </div>
+
+        <div id="mock-list" class="question-list"></div>
+        <div id="mock-detail" class="panel hidden" style="margin-top:16px;"></div>
+      </section>
+
+      <!-- CRAWLER VIEW -->
+      <section id="view-crawler" class="hidden">
+        <div class="topbar">
+          <h2>کراولر هوشمند وبسایت‌های PTE Core</h2>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
+            <label style="font-size:0.8rem;color:var(--muted);display:flex;align-items:center;gap:6px;">
+              سقف هر بخش (۰=نامحدود):
+              <input type="number" id="crawl-per-section" min="0" value="100" style="width:82px;padding:6px 8px;" />
+            </label>
+            <button class="btn btn-primary" id="btn-run-crawl" onclick="runSelectedCrawl()">🚀 شروع کراول زنده منابع انتخابی</button>
+            <button class="btn btn-success" onclick="seedStandardBank()">✨ همگام‌سازی بانک رسمی نمونه PTE Core</button>
+            <button class="btn btn-danger" onclick="purgeNonStandard()">🧹 پاکسازی سوالات غیراستاندارد</button>
+          </div>
+        </div>
+
+        <div class="panel">
+          <div class="panel-title"><span>افزودن وبسایت یا لینک جدید برای کراول</span></div>
+          <div class="form-grid">
+            <div class="form-field">
+              <label>نام منبع</label>
+              <input type="text" id="new-src-name" placeholder="مثلاً: PTE Core Weekly Predictions" />
+            </div>
+            <div class="form-field">
+              <label>آدرس وبسایت (URL)</label>
+              <input type="url" id="new-src-url" class="ltr" placeholder="https://example.com/pte-core-samples" />
+            </div>
+            <div class="form-field">
+              <label>نوع منبع</label>
+              <select id="new-src-type">
+                <option value="practice">نمونه سوال تمرینی</option>
+                <option value="mock">آزمون ماک (Mock Test)</option>
+                <option value="telegram">کانال عمومی تلگرام (t.me/s/...)</option>
+                <option value="official">وبسایت رسمی پیرسون</option>
+              </select>
+            </div>
+            <div class="form-field" style="display:flex;align-items:flex-end;">
+              <button class="btn btn-primary" style="width:100%;" onclick="addCustomSource()">➕ ثبت منبع جدید</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="panel">
+          <div class="panel-title">
+            <span>وبسایت‌های هدف کراولر (رسمی و غیررسمی)</span>
+            <label style="font-size:0.8rem;font-weight:400;display:flex;align-items:center;gap:6px;">
+              <input type="checkbox" id="chk-select-all-src" checked onchange="toggleAllSources(this.checked)" style="width:auto;" />
+              انتخاب همه
+            </label>
+          </div>
+          <div style="overflow-x:auto;">
+            <table class="table">
+              <thead>
+                <tr>
+                  <th>انتخاب</th>
+                  <th>نام منبع</th>
+                  <th>آدرس</th>
+                  <th>نوع</th>
+                  <th>سوالات یافت‌شده</th>
+                  <th>آخرین وضعیت</th>
+                </tr>
+              </thead>
+              <tbody id="sources-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="panel">
+          <div class="panel-title"><span>گزارش اجراهای اخیر کراولر</span></div>
+          <div id="crawl-jobs-list"></div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- EDIT / ADD QUESTION MODAL -->
+  <div id="question-modal" class="modal-backdrop hidden">
+    <div class="modal">
+      <div class="panel-title">
+        <span id="modal-title">ویرایش و دسته‌بندی سوال</span>
+        <button class="btn btn-sm" onclick="closeQuestionModal()">✖ بستن</button>
+      </div>
+      <input type="hidden" id="m-id" />
+      <div class="form-grid">
+        <div class="form-field" style="grid-column:1/-1;">
+          <label>عنوان سوال</label>
+          <input type="text" id="m-title" />
+        </div>
+        <div class="form-field">
+          <label>بخش رسمی PTE Core (مهارت به صورت خودکار تنظیم می‌شود)</label>
+          <select id="m-section"></select>
+        </div>
+        <div class="form-field">
+          <label>نوع رسانه</label>
+          <select id="m-media-type">
+            <option value="text">متنی (Text)</option>
+            <option value="image">تصویری (Image)</option>
+            <option value="audio">صوتی (Audio)</option>
+            <option value="video">ویدیویی (Video)</option>
+          </select>
+        </div>
+        <div class="form-field">
+          <label>سطح سختی سوال</label>
+          <select id="m-difficulty">
+            <option value="easy">آسان (Easy)</option>
+            <option value="medium">متوسط (Medium)</option>
+            <option value="hard">سخت (Hard)</option>
+          </select>
+        </div>
+        <div class="form-field">
+          <label>میزان احتمال وقوع در آزمون</label>
+          <select id="m-probability">
+            <option value="very_high">بسیار زیاد (پیش‌بینی)</option>
+            <option value="high">زیاد (High)</option>
+            <option value="medium">متوسط (Medium)</option>
+            <option value="low">کم (Low)</option>
+          </select>
+        </div>
+        <div class="form-field">
+          <label>میزان تکرار در آزمون‌های قبلی</label>
+          <select id="m-frequency">
+            <option value="unknown">نامشخص</option>
+            <option value="rare">نادر</option>
+            <option value="occasional">گاه‌به‌گاه</option>
+            <option value="frequent">پرتکرار</option>
+            <option value="very_frequent">بسیار پرتکرار</option>
+          </select>
+        </div>
+        <div class="form-field">
+          <label>تعداد تکرار ثبت‌شده</label>
+          <input type="number" id="m-hist-count" min="0" value="0" />
+        </div>
+        <div class="form-field">
+          <label>میزان اعتبار (استاندارد پیرسون)</label>
+          <select id="m-validity">
+            <option value="official_verified">کاملاً معتبر (آزمون رسمی)</option>
+            <option value="high_standard">استاندارد بالا (پیرسون)</option>
+            <option value="moderate_standard">استاندارد متوسط</option>
+            <option value="needs_review">نیازمند بررسی</option>
+          </select>
+        </div>
+        <div class="form-field">
+          <label>امتیاز اعتبار (۰ تا ۱۰۰)</label>
+          <input type="number" id="m-validity-score" min="0" max="100" value="85" />
+        </div>
+        <div class="form-field" style="display:flex;align-items:center;gap:8px;padding-top:18px;">
+          <input type="checkbox" id="m-official" style="width:auto;" />
+          <label for="m-official" style="margin:0;cursor:pointer;color:var(--text);">قبلاً در آزمون رسمی PTE Core آمده است (کاملاً معتبر)</label>
+        </div>
+      </div>
+
+      <div class="form-field" style="margin-bottom:10px;">
+        <label>متن سوال (Prompt Text — قابل ویرایش)</label>
+        <textarea id="m-prompt" class="ltr" rows="5"></textarea>
+      </div>
+      <div class="form-field" style="margin-bottom:10px;">
+        <label>متن فایل صوتی / Transcript (اختیاری)</label>
+        <textarea id="m-transcript" class="ltr" rows="3"></textarea>
+      </div>
+      <div class="form-field" style="margin-bottom:14px;">
+        <label>پاسخ نمونه / کلید پاسخ (JSON یا متن ساده)</label>
+        <textarea id="m-answer" class="ltr" rows="2"></textarea>
+      </div>
+
+      <div style="display:flex;justify-content:flex-end;gap:8px;">
+        <button class="btn" onclick="closeQuestionModal()">انصراف</button>
+        <button class="btn btn-primary" onclick="saveQuestionModal()">💾 ذخیره تغییرات</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- IMAGE LIGHTBOX -->
+  <div id="lightbox" class="modal-backdrop hidden" onclick="this.classList.add('hidden')">
+    <img id="lightbox-img" style="max-width:92vw;max-height:90vh;border-radius:12px;background:#fff;" />
+  </div>
+
+  <div id="toast" class="toast hidden"></div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>
