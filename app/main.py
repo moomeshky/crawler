@@ -57,11 +57,21 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
+ALLOWED_CORS_ORIGINS = [
+    "http://localhost:3000",
+    "http://127.0.0.1:3000",
+    "https://lang-test-online.vercel.app",
+    "http://localhost:8000",
+    "http://127.0.0.1:8000",
+]
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=ALLOWED_CORS_ORIGINS,
+    allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
+    allow_private_network=True,
 )
 
 app.mount("/media", StaticFiles(directory=str(MEDIA_DIR)), name="media")
@@ -366,81 +376,230 @@ def api_list_crawl_jobs():
     return {"items": items}
 
 
-# --- SMART SCREENSHOT & CLIPBOARD CAPTURE WATCHER ---
+# --- TELEGRAM SOURCES (LOCAL) ---
 
-@app.get("/api/capture/status")
-def api_capture_status():
-    return capture_watcher.status()
+import subprocess
+import sys
+from pydantic import BaseModel as _TgBaseModel
+from app.config import BASE_DIR as _TG_BASE_DIR, DATA_DIR as _TG_DATA_DIR
 
-
-@app.post("/api/capture/start")
-def api_capture_start(section_hint: str = "auto", exam_type: str = "pte_core"):
-    return capture_watcher.start(section_hint=section_hint, exam_type=exam_type)
-
-
-@app.post("/api/capture/stop")
-def api_capture_stop():
-    return capture_watcher.stop()
+_TG_SOURCES_FILE = _TG_DATA_DIR / "telegram_sources.json"
+_TG_INGESTOR_SCRIPT = _TG_BASE_DIR / "scripts" / "telegram_exam_ingestor.py"
 
 
-@app.post("/api/capture/section")
-def api_capture_section(section_hint: str = "auto", exam_type: Optional[str] = None):
-    return capture_watcher.set_section_hint(section_hint=section_hint, exam_type=exam_type)
+def _normalize_tg_channel(raw: str) -> str:
+    s = (raw or "").strip()
+    if not s:
+        return ""
+    s = re.sub(r"^https?://", "", s, flags=re.I)
+    s = re.sub(r"^(www\.)?(t\.me|telegram\.me)/(s/)?", "", s, flags=re.I)
+    s = s.split("?")[0].split("#")[0].strip("/").split("/")[0]
+    s = s.lstrip("@").strip()
+    if not re.match(r"^[A-Za-z0-9_]{3,64}$", s):
+        return ""
+    return s
 
 
-# --- CELPIPHUB AUTHENTICATED BROWSER INGESTION ---
-
-from pydantic import BaseModel
-
-
-class CelpipHubIngestRequest(BaseModel):
-    url: str
-    test_label: str
-    skill: str
-    html: str
-    download_media: bool = True
+def _normalize_tg_exam_type(raw: str) -> str:
+    v = (raw or "").strip().lower().replace(" ", "_")
+    if v in ("celpip", "celpip_general"):
+        return "celpip"
+    if v in ("pte_core", "ptecore", "pte"):
+        return "pte_core"
+    raise HTTPException(status_code=400, detail="exam_type must be celpip or pte_core")
 
 
-@app.post("/api/celpiphub/ingest-html")
-async def api_celpiphub_ingest_html(payload: CelpipHubIngestRequest):
-    return await ingest_celpiphub_page(
-        html=payload.html,
-        page_url=payload.url,
-        test_label=payload.test_label,
-        skill=payload.skill,
-        download_media_files=payload.download_media,
+def _read_tg_cfg() -> Dict[str, Any]:
+    if not _TG_SOURCES_FILE.exists():
+        return {"channels": [], "reddit_rss": [], "json_exports": []}
+    raw = json.loads(_TG_SOURCES_FILE.read_text(encoding="utf-8-sig"))
+    if isinstance(raw, list):
+        return {"channels": raw, "reddit_rss": [], "json_exports": []}
+    out = dict(raw)
+    out.setdefault("channels", [])
+    out.setdefault("reddit_rss", [])
+    out.setdefault("json_exports", [])
+    return out
+
+
+def _read_tg_sources() -> List[Dict[str, str]]:
+    cfg = _read_tg_cfg()
+    out: List[Dict[str, str]] = []
+    for item in cfg.get("channels", []):
+        if isinstance(item, str):
+            name = _normalize_tg_channel(item)
+            exam = "celpip"
+        elif isinstance(item, dict):
+            name = _normalize_tg_channel(str(item.get("name", "")))
+            exam = str(item.get("exam_type", "celpip")).strip().lower()
+        else:
+            continue
+        if name:
+            out.append({"name": name, "exam_type": exam})
+    return out
+
+
+def _write_tg_sources(items: List[Dict[str, str]]) -> None:
+    cfg = _read_tg_cfg()
+    cfg["channels"] = items
+    _TG_SOURCES_FILE.parent.mkdir(parents=True, exist_ok=True)
+    _TG_SOURCES_FILE.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+class TelegramSourceItem(_TgBaseModel):
+    name: str
+    exam_type: str = "celpip"
+
+
+class TelegramRunRequest(_TgBaseModel):
+    pages: int = 5
+
+
+@app.get("/api/telegram-sources")
+def api_get_telegram_sources():
+    items = _read_tg_sources()
+    return {"items": items, "count": len(items)}
+
+
+@app.post("/api/telegram-sources")
+def api_add_telegram_source(payload: TelegramSourceItem):
+    name = _normalize_tg_channel(payload.name)
+    if not name:
+        raise HTTPException(status_code=400, detail="Invalid Telegram channel username or URL")
+    exam_type = _normalize_tg_exam_type(payload.exam_type)
+    items = _read_tg_sources()
+    if any(x["name"].lower() == name.lower() and x["exam_type"] == exam_type for x in items):
+        return {"added": False, "duplicate": True, "item": {"name": name, "exam_type": exam_type}, "items": items}
+    entry = {"name": name, "exam_type": exam_type}
+    items.append(entry)
+    _write_tg_sources(items)
+    return {"added": True, "duplicate": False, "item": entry, "items": items}
+
+
+@app.delete("/api/telegram-sources")
+def api_delete_telegram_source(
+    payload: Optional[TelegramSourceItem] = None,
+    name: Optional[str] = Query(None),
+    exam_type: Optional[str] = Query(None),
+):
+    norm_name = _normalize_tg_channel(payload.name if payload else (name or ""))
+    norm_exam = _normalize_tg_exam_type(payload.exam_type if payload else (exam_type or ""))
+    items = _read_tg_sources()
+    kept = [x for x in items if not (x["name"].lower() == norm_name.lower() and x["exam_type"] == norm_exam)]
+    deleted = len(items) - len(kept)
+    if deleted:
+        _write_tg_sources(kept)
+    return {"deleted": bool(deleted), "removed_count": deleted, "items": kept}
+
+
+@app.post("/api/telegram-sources/run")
+def api_run_telegram_sources(payload: TelegramRunRequest = TelegramRunRequest()):
+    pages = max(1, min(int(payload.pages or 5), 50))
+    if not _TG_INGESTOR_SCRIPT.exists():
+        raise HTTPException(status_code=404, detail=f"Script not found: {_TG_INGESTOR_SCRIPT}")
+    proc = subprocess.run(
+        [sys.executable, str(_TG_INGESTOR_SCRIPT), "--pages", str(pages)],
+        cwd=str(_TG_BASE_DIR),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=300,
     )
+    return {
+        "ok": proc.returncode == 0,
+        "pages": pages,
+        "stdout": (proc.stdout or "").strip()[-4000:],
+        "stderr": (proc.stderr or "").strip()[-2000:],
+    }
 
 
-# --- FRENCH-TCF AUTHENTICATED BROWSER INGESTION ---
+# --- STUDIO CAPTURE BRIDGE ---
+from fastapi import Header as _StudioHeader
+from app.capture_watcher import set_studio_token as _set_studio_token, _STUDIO_QUEUE as _SQ, _STUDIO_STATS as _SS
 
-class TcfSeriesIngestRequest(BaseModel):
-    url: str
-    series_label: str
-    section: str
-    questions_json: List[Dict[str, Any]]
-    download_media: bool = True
+@app.post("/api/studio-capture/start")
+def api_studio_capture_start(
+    exam_type: str = Query("auto"),
+    section_hint: str = Query("auto"),
+    authorization: Optional[str] = _StudioHeader(None),
+):
+    if authorization and authorization.lower().startswith("bearer "):
+        _set_studio_token(authorization.split(" ", 1)[1].strip())
+    capture_watcher.start(section_hint=section_hint, exam_type=exam_type)
+    return {"running": True, "queued": _SQ.qsize(), "studio_stats": _SS}
 
-
-class TcfSubjectsIngestRequest(BaseModel):
-    section: str
-    subjects: List[Dict[str, Any]]
-
-
-@app.post("/api/tcf/ingest-series")
-async def api_tcf_ingest_series(payload: TcfSeriesIngestRequest):
-    return await ingest_tcf_series(
-        url=payload.url,
-        series_label=payload.series_label,
-        section=payload.section,
-        questions_json=payload.questions_json,
-        download_media_files=payload.download_media,
-    )
+@app.get("/api/studio-capture/status")
+def api_studio_capture_status():
+    return {"running": bool(capture_watcher.status().get("active", False)), "queued": _SQ.qsize(), "studio_stats": _SS}
 
 
-@app.post("/api/tcf/ingest-subjects")
-async def api_tcf_ingest_subjects(payload: TcfSubjectsIngestRequest):
-    return await ingest_tcf_subjects(
-        section=payload.section,
-        subjects=payload.subjects,
-    )
+import subprocess as _sync_sp
+import threading as _sync_th
+from fastapi import Request as _SyncRequest
+
+_SYNC_LOCK = _sync_th.Lock()
+_SYNC_STATE = {"running": False, "last_exit": None, "log": []}
+
+def _run_queue_sync(limit: int, url: str, token: str):
+    cmd = [
+        sys.executable,
+        "-u",
+        str(_TG_BASE_DIR / "scripts" / "sync_queue_to_studio.py"),
+        "--limit", str(limit),
+        "--url", url,
+        "--token", token,
+    ]
+    try:
+        proc = _sync_sp.Popen(
+            cmd,
+            cwd=str(_TG_BASE_DIR),
+            stdout=_sync_sp.PIPE,
+            stderr=_sync_sp.STDOUT,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            bufsize=1,
+        )
+        for line in proc.stdout:
+            clean = line.rstrip()
+            if clean:
+                with _SYNC_LOCK:
+                    _SYNC_STATE["log"].append(clean)
+                    if len(_SYNC_STATE["log"]) > 80:
+                        _SYNC_STATE["log"] = _SYNC_STATE["log"][-80:]
+        rc = proc.wait()
+        with _SYNC_LOCK:
+            _SYNC_STATE["last_exit"] = rc
+    except Exception as e:
+        with _SYNC_LOCK:
+            _SYNC_STATE["log"].append(f"ERROR: {e}")
+            _SYNC_STATE["last_exit"] = -1
+    finally:
+        with _SYNC_LOCK:
+            _SYNC_STATE["running"] = False
+
+@app.post("/api/studio-sync/start")
+async def studio_sync_start(request: _SyncRequest, limit: int = 20, url: str = "https://lang-test-online.vercel.app"):
+    auth = request.headers.get("authorization", "")
+    token = auth.replace("Bearer ", "").replace("bearer ", "").strip()
+    if not token:
+        return {"ok": False, "error": "Missing Authorization Bearer token"}
+    with _SYNC_LOCK:
+        if _SYNC_STATE["running"]:
+            return {"ok": False, "error": "Sync already running"}
+        _SYNC_STATE["running"] = True
+        _SYNC_STATE["last_exit"] = None
+        _SYNC_STATE["log"] = [f"Starting queue sync: limit={limit}, url={url}"]
+    t = _sync_th.Thread(target=_run_queue_sync, args=(max(1, min(limit, 200)), url, token), daemon=True)
+    t.start()
+    return {"ok": True, "started": True, "limit": limit}
+
+@app.get("/api/studio-sync/status")
+def studio_sync_status():
+    with _SYNC_LOCK:
+        return {
+            "running": _SYNC_STATE["running"],
+            "last_exit": _SYNC_STATE["last_exit"],
+            "log": list(_SYNC_STATE["log"][-30:]),
+        }
